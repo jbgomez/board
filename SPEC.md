@@ -1947,8 +1947,10 @@ reads from Vercel's API, which answers the same views.
   `board_terms` (labels and the mentions in each message's text, as an index), the sync state's four maps
   (`board_sync_threads`, `board_external_threads`, `board_copies`,
   `board_external_messages`), and `board_positions` (the last log index
-  applied). Each event is one transaction that claims its index first, so a
-  retried or superseded attempt changes nothing. A writer applies its own
+  applied). On SQLite each transaction claims one event by index first, so
+  a retried or superseded attempt changes nothing. On Postgres the consumer can
+  claim up to 128 consecutive events in one transaction. It keeps each
+  version and advances the position only with the whole page. A writer applies its own
   events itself when each is the very next one, and otherwise waits for the
   consumer.
 - **The same fold.** A message is built by `foldMessages`, and the sync state by
@@ -1956,7 +1958,7 @@ reads from Vercel's API, which answers the same views.
   touches: the tables hold exactly what folding the whole log would.
 - **One interface.** The board reads through `MessageTables` (`message`,
   `thread`, `messagesAt`, `messages(filter, page)`, `threads(filter, page)`,
-  sync's lookups, `apply`, `applyNext`, `position`), stated in board terms. A
+  sync's lookups, `apply`, `applyNext`, optional `applyPage`, `position`), in board terms. A
   `BoardStore` is `{ log, tables, close }`: the engine's log and these tables,
   in one SQLite file, or in memory for tests (`local({ memory: true })`, its
   tables in an in-memory SQLite). One conformance suite holds each to the

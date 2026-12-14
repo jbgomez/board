@@ -102,7 +102,7 @@ const MENTION_TERMS = 'mention_terms'
  * columns go without NUL and with U+FFFD for a lone surrogate, and the lookups
  * that find them do the same.
  */
-const clean = (value: string) => value.replaceAll('\u0000', '').toWellFormed()
+export const clean = (value: string) => value.replaceAll('\u0000', '').toWellFormed()
 
 /**
  * A mention's term, each one as the text has it (`mentionTerms`). Label keys start with a letter or
@@ -194,6 +194,50 @@ function clauses(filter: MessageFilter, p: Params): string[] {
 const parse = (row: Record<string, unknown> | undefined): Message | null =>
   row === undefined || row.data === null || row.data === undefined ? null : (JSON.parse(String(row.data)) as Message)
 
+/** The sync rows an event writes, as values; null when it writes none. */
+function syncPayload(change: SyncChange) {
+  if (!change.thread && !change.externalThreads.length && !change.copies.length && !change.externalMessages.length) return null
+  return {
+    thread: change.thread ? { key: clean(change.thread.key), data: JSON.stringify(change.thread.data) } : null,
+    external_threads: change.externalThreads.map(([external, thread]) => [clean(external), clean(thread)] as const),
+    copies: change.copies.map(([message, target, copy]) => [message, clean(target), JSON.stringify(copy)] as const),
+    external_messages: change.externalMessages.map(([key, message]) => [clean(key), message] as const),
+  }
+}
+
+/** What an event writes, as column values: the one place they're derived. */
+export function payload(event: BoardEvent, change: Change, sync: SyncChange) {
+  const m = change.message?.after
+  return {
+    message: m && {
+      id: m.id,
+      created: change.message!.created,
+      event_id: clean(event.id),
+      channel: m.channel,
+      re: m.re,
+      by_actor: clean(m.by.actor),
+      by_principal: clean(m.by.principal),
+      by_profile: m.by.profile === null ? null : clean(m.by.profile),
+      from_key: m.from,
+      no_sync: m.noSync,
+      text_lower: clean(m.text.toLowerCase()),
+      deleted: m.deleted,
+      created_at: Date.parse(m.createdAt),
+      data: JSON.stringify(m),
+    },
+    terms:
+      m && change.message!.terms
+        ? [
+            ...Object.entries(m.labels).map(([key, value]) => [key, clean(value)] as const),
+            ...indexedMentions(m.text).map((term) => [MENTION, clean(term)] as const),
+            ...carriedFiles(m).map((id) => [ATTACHMENT, clean(id)] as const),
+          ]
+        : null,
+    summary: change.summary ?? null,
+    sync: syncPayload(sync),
+  }
+}
+
 /** The tables on a SQL database. */
 export function sqlTables(db: Db): MessageTables {
   /**
@@ -281,50 +325,6 @@ export function sqlTables(db: Db): MessageTables {
       ...(owner ? { owner: String(owner.thread) } : {}),
       thread: thread ? (JSON.parse(String(thread.data)) as SyncedThread) : undefined,
       copy: copy ? (JSON.parse(String(copy.data)) as ExternalCopy) : undefined,
-    }
-  }
-
-  /** The sync rows an event writes, as values; null when it writes none. */
-  function syncPayload(change: SyncChange) {
-    if (!change.thread && !change.externalThreads.length && !change.copies.length && !change.externalMessages.length) return null
-    return {
-      thread: change.thread ? { key: clean(change.thread.key), data: JSON.stringify(change.thread.data) } : null,
-      external_threads: change.externalThreads.map(([external, thread]) => [clean(external), clean(thread)]),
-      copies: change.copies.map(([message, target, copy]) => [message, clean(target), JSON.stringify(copy)]),
-      external_messages: change.externalMessages.map(([key, message]) => [clean(key), message]),
-    }
-  }
-
-  /** What an event writes, as column values: the one place they're derived. */
-  function payload(event: BoardEvent, change: Change, sync: SyncChange) {
-    const m = change.message?.after
-    return {
-      message: m && {
-        id: m.id,
-        created: change.message!.created,
-        event_id: clean(event.id),
-        channel: m.channel,
-        re: m.re,
-        by_actor: clean(m.by.actor),
-        by_principal: clean(m.by.principal),
-        by_profile: m.by.profile === null ? null : clean(m.by.profile),
-        from_key: m.from,
-        no_sync: m.noSync,
-        text_lower: clean(m.text.toLowerCase()),
-        deleted: m.deleted,
-        created_at: Date.parse(m.createdAt),
-        data: JSON.stringify(m),
-      },
-      terms:
-        m && change.message!.terms
-          ? [
-              ...Object.entries(m.labels).map(([key, value]) => [key, clean(value)] as const),
-              ...indexedMentions(m.text).map((term) => [MENTION, clean(term)] as const),
-              ...carriedFiles(m).map((id) => [ATTACHMENT, clean(id)] as const),
-            ]
-          : null,
-      summary: change.summary ?? null,
-      sync: syncPayload(sync),
     }
   }
 

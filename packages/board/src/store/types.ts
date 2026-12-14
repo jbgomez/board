@@ -52,6 +52,8 @@ export interface MessageTables {
   position(): Promise<number>
   /** Applies one board event, exactly once: an event at or below the position changes nothing. */
   apply(event: BoardEvent): Promise<void>
+  /** Claims a contiguous page starting just after the position, or writes nothing. */
+  applyPage?(events: readonly BoardEvent[]): Promise<boolean>
   /**
    * Applies `event` only if it's the very next one, and says whether it did: a
    * writer catching the tables up on its own write, without waiting on the consumer.

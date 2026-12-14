@@ -617,6 +617,110 @@ describe("a message's version", () => {
   })
 })
 
+describe(`projection pages on ${POSTGRES}`, () => {
+  it('keeps intermediate versions, thread order, filters and sync mappings across competing pages', async () => {
+    const events = history(8, 400)
+    const tables = await postgresTables()
+    try {
+      for (let i = 0; i < events.length; i += 100) {
+        const page = events.slice(i, i + 100)
+        const attempts = await Promise.all([tables.applyPage!(page), tables.applyPage!(page)])
+        expect(attempts.sort()).toEqual([false, true])
+        expect(await tables.position()).toBe(i + 100)
+        const { messages, actors, sync } = fold(events, i + 100)
+        const ids = Object.keys(messages.byId).map(Number)
+        expect(Object.fromEntries(await tables.messagesAt(ids, i + 57))).toEqual(fold(events, i + 57).messages.byId)
+        for (const filters of FILTERS) {
+          const matches = compileFilter(filters, { me: null, actors, messages, access: FULL_ACCESS })
+          const filter = toMessageFilter(filters, { me: null, actors, access: FULL_ACCESS })
+          const got = await tables.threads(filter, { limit: 500 })
+          expect(got.threads).toEqual(expectedThreads(messages, matches, { limit: 500 }))
+        }
+        expect(Object.fromEntries(await tables.copiesOf(ids))).toEqual(sync.copies)
+        for (const [key, thread] of Object.entries(sync.threads)) expect(await tables.syncOf(key)).toEqual(thread)
+        for (const [target, thread] of Object.entries(sync.byExternalThread)) expect(await tables.threadOf(target)).toBe(thread)
+        for (const [key, id] of Object.entries(sync.byExternalMessage)) {
+          const split = key.lastIndexOf('|')
+          expect(await tables.messageOf(key.slice(0, split), key.slice(split + 1))).toBe(id)
+        }
+      }
+    } finally {
+      await tables.close()
+    }
+  }, 30_000)
+
+  it('keeps the original post ID, each revision and the latest surviving reply within a page', async () => {
+    const by = AUTHORS[0]
+    const post = { by, channel: 'dev', thread: 'root', from: null, origin: null, replyTo: null, labels: {}, noSync: false }
+    const about = { id: 1, thread: 'root', by, from: null }
+    const events = [
+      { type: 'message.posted', payload: { ...post, re: null, text: '@ada' } },
+      { type: 'message.posted', payload: { ...post, re: 1, text: 'earlier' } },
+      { type: 'message.edited', payload: { ...about, text: '@bo' } },
+      { type: 'reaction.added', payload: { ...about, emoji: 'eyes' } },
+      { type: 'message.posted', payload: { ...post, re: 1, text: 'kept' } },
+      { type: 'message.posted', payload: { ...post, re: 1, text: 'removed' } },
+      { type: 'message.deleted', payload: { ...about, id: 6 } },
+      { type: 'message.deleted', payload: { ...about, id: 2 } },
+    ].map((e, i) => ({ ...e, index: i + 1, id: i ? 'e' + i : 'root', sessionId: 'board', createdAt: new Date(i) }) as BoardEvent)
+    const tables = await postgresTables()
+    try {
+      await tables.messages({ mentions: { terms: ['ada'], prefixes: [] } }, { limit: 10 })
+      expect(await tables.applyPage!(events.slice(0, 2))).toBe(true)
+      expect(await tables.applyPage!(events.slice(2))).toBe(true)
+      for (const event of events) {
+        expect(Object.fromEntries(await tables.messagesAt([1, 2, 5, 6], event.index))).toEqual(fold(events, event.index).messages.byId)
+      }
+      expect(await tables.byEventId('root')).toEqual(fold(events).messages.byId[1])
+      const mentions = (name: string) => tables.threads({ mentions: { terms: [name], prefixes: [] } }, { limit: 10 })
+      expect((await mentions('ada')).threads).toEqual([])
+      const expected = [{ replies: 1, last: { text: 'kept' } }]
+      expect((await mentions('bo')).threads).toMatchObject(expected)
+      // Neither the post nor its deletion exists in the database at the start of this page.
+      expect(await tables.applyPage!([
+        { ...events[5]!, index: 9, id: 'temporary' },
+        { ...events[6]!, index: 10, id: 'delete', type: 'message.deleted', payload: { ...about, id: 9 } },
+      ])).toBe(true)
+      expect((await mentions('bo')).threads).toMatchObject(expected)
+
+      const remove = (index: number, id: number): BoardEvent => ({
+        ...events[6]!, index, id: 'delete-' + id, type: 'message.deleted', payload: { ...about, id },
+      })
+      expect(await tables.applyPage!([11, 12, 13].map((index) => ({ ...events[5]!, index, id: 'reply-' + index })))).toBe(true)
+      expect(await tables.applyPage!([remove(14, 11)])).toBe(true)
+      expect((await mentions('bo')).threads).toMatchObject([{ replies: 3, last: { id: 13 } }])
+      expect(await tables.applyPage!([remove(15, 13), remove(16, 12)])).toBe(true)
+      expect((await mentions('bo')).threads).toMatchObject(expected)
+    } finally {
+      await tables.close()
+    }
+  }, 20_000)
+
+  it('rolls back a failed page and resumes after the last committed event without skipping a gap', async () => {
+    const pool = await freshPoolWithTables()
+    const store = postgresStore(pool)
+    const tables = store.tables
+    const events = history(1, 100)
+    try {
+      expect(await tables.applyPage!(events.slice(0, 50))).toBe(true)
+      expect(await tables.applyPage!(events.slice(51))).toBe(false)
+      expect(await tables.applyPage!([events[50]!, events[52]!])).toBe(false)
+      await pool.query('alter table board_versions add constraint interrupt check (log_index <= 50)')
+      await expect(tables.applyPage!(events.slice(50))).rejects.toMatchObject({ code: '23514' })
+      expect(await tables.position()).toBe(50)
+      expect((await tables.threads({}, { limit: 100 })).threads).toEqual(expectedThreads(fold(events, 50).messages, () => true, { limit: 100 }))
+      await pool.query('alter table board_versions drop constraint interrupt')
+      expect(await tables.applyNext(events[50]!)).toBe(true)
+      expect(await tables.applyPage!(events.slice(50))).toBe(false)
+      expect(await tables.applyPage!(events.slice(51))).toBe(true)
+      expect((await tables.threads({}, { limit: 100 })).threads).toEqual(expectedThreads(fold(events).messages, () => true, { limit: 100 }))
+    } finally {
+      await store.close()
+      await pool.end()
+    }
+  }, 20_000)
+})
+
 describe('the SQL tables', () => {
   it('index the mentions in a message text on a board written when they were the actor IDs a write resolved', async () => {
     const by = AUTHORS[0]

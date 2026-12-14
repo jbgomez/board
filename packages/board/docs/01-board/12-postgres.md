@@ -138,6 +138,10 @@ webhooks.
 
 ## The tables
 
+When a board restarts with events still to apply, it catches the tables up
+in batches of up to 128 events. Each batch commits together and keeps every
+version of each message.
+
 `sql/postgres/schema.sql`, in the package, is every table the
 board needs, in one file. Each statement creates only what's missing and leaves
 existing data alone, so it's safe to apply again, and a breakpoint comment

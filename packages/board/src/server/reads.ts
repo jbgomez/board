@@ -9,12 +9,36 @@ import type { BoardSession } from './a2.ts'
 import { linkedIds, type Reader } from './feed.ts'
 import { waitUntil } from './wait-until.ts'
 
-/** Keeps the tables from the board's log, one event at a time, from the first. */
+const PAGE = 128
+
+/** Keep the same ordered consumer even when its tables can project a whole page ahead. */
 export function tablesConsumer(tables: MessageTables) {
+  let applied = 0
+  let singleThrough = 0
   return consumer({ contract: boardContract, name: TABLES_CONSUMER, lane: 'tables', backfill: true }).run(async (ctx) => {
     // The tables keep one position, the board session's: another session's indexes would move it.
     if (ctx.session.id !== BOARD_SESSION) return
-    await tables.apply(ctx.event as BoardEvent)
+    const event = ctx.event as BoardEvent
+    if (tables.applyPage && event.index > singleThrough) {
+      if (event.index <= applied) return
+      const position = await tables.position()
+      if (position >= event.index) return
+      if (position === event.index - 1) {
+        const end = event.index + PAGE - 1
+        try {
+          const tail = await ctx.session.history({ gte: event.index + 1, lte: end })
+          const page = [event, ...tail] as BoardEvent[]
+          if (await tables.applyPage(page)) {
+            applied = page.at(-1)!.index
+            return
+          }
+        } catch {
+          // A later failure mustn't strand this event or retry the same broken page at every index.
+          singleThrough = end
+        }
+      }
+    }
+    await tables.apply(event)
   })
 }
 
