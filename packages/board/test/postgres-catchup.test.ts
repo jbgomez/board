@@ -9,7 +9,7 @@ import { postgresStore } from '../src/store/postgres.ts'
 import { board, BOARD_URL } from './harness.ts'
 import { freshPoolWithTables, POSTGRES, TEST_DATABASE_URL } from './postgres-harness.ts'
 
-/** Count writes to board's projections separately from the log's own consumer bookkeeping. */
+/** Counts writes to the board's tables separately from writes to the log. */
 function measured(pool: PgPool) {
   const io = { queries: 0, writes: 0, transactions: 0 }
   function observe(client: PgQueryable): PgQueryable['query'] {
@@ -38,7 +38,7 @@ function measured(pool: PgPool) {
   return { observed, io }
 }
 
-// As after a crash between appending to the log and applying those events to the tables.
+// Simulate a crash after the log commits but before the tables catch up.
 async function recover(pool: PgPool, start: number, count: number) {
   const store = postgresStore(pool)
   const by = { actor: 'vercel:user:u_ada', principal: 'vercel:user:u_ada', profile: null }
@@ -104,7 +104,7 @@ it(`catches up a page of pending posts in one projection transaction on ${POSTGR
 
 it('resumes one event at a time when the database rejects a page', async () => {
   const pool = await freshPoolWithTables()
-  // A sequence, unlike table rows, survives a rollback.
+  // The sequence records failed attempts even after rollback.
   await pool.query(`
     create sequence failures;
     create function interrupt() returns trigger language plpgsql as $$
@@ -121,7 +121,7 @@ it('resumes one event at a time when the database rejects a page', async () => {
   expect((await pool.query('select last_value::int, is_called from failures')).rows).toEqual([{ last_value: 1, is_called: true }])
 }, 20_000)
 
-// Run separately from the recovery measurements, with both instances serving requests.
+// Measure two instances sharing one board after recovery.
 async function traffic(pool: PgPool) {
   const { observed, io } = measured(pool)
   const backends = [postgres({ pool: observed, blob: memoryBlob() }), postgres({ pool: observed, blob: memoryBlob() })]

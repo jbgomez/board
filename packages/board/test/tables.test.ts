@@ -676,7 +676,7 @@ describe(`projection pages on ${POSTGRES}`, () => {
       expect((await mentions('ada')).threads).toEqual([])
       const expected = [{ replies: 1, last: { text: 'kept' } }]
       expect((await mentions('bo')).threads).toMatchObject(expected)
-      // Neither the post nor its deletion exists in the database at the start of this page.
+      // Posting and deleting a reply in one page should leave the earlier reply last.
       expect(await tables.applyPage!([
         { ...events[5]!, index: 9, id: 'temporary' },
         { ...events[6]!, index: 10, id: 'delete', type: 'message.deleted', payload: { ...about, id: 9 } },

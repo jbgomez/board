@@ -6,13 +6,12 @@ import { clean, payload, TABLES_CONSUMER, type Db, type Sql } from './sql.ts'
 const sql = (text: string, ...values: unknown[]): Sql => ({ text, values })
 type Row = Record<string, unknown>
 
-/** One set of rows per table. The position claim below fences these reads against competing writers. */
+/** Applies a page only if no other writer has advanced the position. */
 export async function applyPage(db: Db, events: readonly BoardEvent[]): Promise<boolean> {
   const first = events[0]
   if (!first || events.some((e, i) => e.index !== first.index + i || e.sessionId !== first.sessionId)) return false
 
-  // Check before reading anything we fold onto. A preceding page must already be visible,
-  // even if it would finish in time for our claim. The first page claims an absent position.
+  // The preceding page must be visible before we read its rows. Check again at commit.
   if (first.index > 1) {
     const [row] = await db.all(sql('select log_index from board_positions where consumer = $1', TABLES_CONSUMER))
     if (Number(row?.log_index) !== first.index - 1) return false
@@ -30,8 +29,7 @@ export async function applyPage(db: Db, events: readonly BoardEvent[]): Promise<
   const copies = keys.flatMap((k) => k.copy ? [{ message_id: k.copy[0], target: clean(k.copy[1]) }] : [])
   const targets = keys.flatMap((k) => k.external === undefined ? [] : [clean(k.external)])
   const [existing, synced, copied, owners] = await Promise.all([
-    // Only look back through a thread if its last reply goes away. The final
-    // summary must also skip replies deleted later in the same page.
+    // When the last reply goes away, skip every reply deleted in this page.
     ids.size ? db.all(sql(`select m.*, case when m.re is null and m.at = any($2::bigint[]) then
       (select r.id from board_messages r where r.re = m.id and not r.deleted and r.id <> all($2::bigint[])
         order by r.id desc limit 1) else m.at end as previous_last
@@ -46,8 +44,7 @@ export async function applyPage(db: Db, events: readonly BoardEvent[]): Promise<
 
   const rows = new Map(existing.map((r) => [Number(r.id), r]))
   const latest = new Map<number, number>()
-  // A reply both posted and removed in this page has no stored row to find its
-  // root by. Keep the root's old last reply unless the page removes it too.
+  // A reply posted and deleted in this page leaves the previous last reply in place.
   for (const row of existing) {
     if (row.re === null && row.previous_last != null) latest.set(Number(row.id), Number(row.previous_last))
   }
@@ -86,8 +83,7 @@ export async function applyPage(db: Db, events: readonly BoardEvent[]): Promise<
     const written = payload(event, change, sync)
     const m = written.message
     if (m) {
-      // A small edit can copy a large message into every version. Fall back
-      // to individual events before serializing an oversized batch.
+      // Even a small edit stores a full copy of the message.
       versionBytes += Buffer.byteLength(m.data)
       if (versionBytes > 8 * 1024 * 1024) throw new RangeError('Too much message history for one page')
       const next = { ...m, event_id: row?.event_id ?? m.event_id, replies: row?.replies ?? 0, at: row?.at ?? null }
@@ -124,7 +120,7 @@ export async function applyPage(db: Db, events: readonly BoardEvent[]): Promise<
   }
 
   const writes: Sql[] = []
-  // Explicit columns let a newer release add a column with a default during a rolling deploy.
+  // Name the columns so a newer schema can supply defaults for added columns.
   function insert(table: string, columns: string, records: Iterable<Row>, conflict = '') {
     const values = Array.from(records)
     if (values.length) writes.push(sql(`insert into ${table} (${columns})

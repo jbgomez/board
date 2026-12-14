@@ -11,7 +11,7 @@ import { waitUntil } from './wait-until.ts'
 
 const PAGE = 128
 
-/** Keep the same ordered consumer even when its tables can project a whole page ahead. */
+/** Applies the board's log in order, a page at a time when the tables support it. */
 export function tablesConsumer(tables: MessageTables) {
   let applied = 0
   let singleThrough = 0
@@ -33,7 +33,7 @@ export function tablesConsumer(tables: MessageTables) {
             return
           }
         } catch {
-          // A later failure mustn't strand this event or retry the same broken page at every index.
+          // Apply this event on its own and skip batching for the rest of the failed page.
           singleThrough = end
         }
       }
